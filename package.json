@@ -13,12 +13,16 @@
     "typescript": "^5"
   },
   "dependencies": {
+    "@supabase/supabase-js": "^2.103.3",
     "axios": "^1.15.0",
     "cors": "^2.8.6",
     "dotenv": "^17.4.2",
     "express": "^5.2.1",
+    "install": "^0.13.0",
     "mongodb": "^7.1.1",
     "mongoose": "^9.4.1",
+    "npm": "^11.12.1",
+    "postgres": "^3.4.9",
     "uuid": "^13.0.0"
   },
   "scripts": {
