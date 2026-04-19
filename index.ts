@@ -1,40 +1,45 @@
 /// <reference types="bun-types" />
 
+import dotenv from "dotenv";
+dotenv.config();
+
 import express from "express";
 import type { Request, Response } from "express";
 import cors from "cors";
 import axios from "axios";
-import postgres from "postgres";
+import mongoose from "mongoose";
 import { v7 as uuidv7 } from "uuid";
 
 // =====================
-// INIT
+// CONFIG
+// =====================
+const PORT = process.env.PORT || 4000;
+const MONGO_URI = process.env.MONGO_URI;
+
+// =====================
+// INIT APP
 // =====================
 const app = express();
-const PORT = process.env.PORT || 4000;
-const sql = postgres(process.env.DATABASE_URL!);
-
 app.use(cors({ origin: "*" }));
 app.use(express.json());
 
 // =====================
-// CREATE TABLE
+// SCHEMA & MODEL
 // =====================
-await sql`
-  CREATE TABLE IF NOT EXISTS profiles (
-    id TEXT PRIMARY KEY,
-    name TEXT UNIQUE NOT NULL,
-    gender TEXT,
-    gender_probability FLOAT,
-    sample_size INT,
-    age INT,
-    age_group TEXT,
-    country_id TEXT,
-    country_probability FLOAT,
-    created_at TEXT
-  )
-`;
-console.log("Database ready 🚀");
+const profileSchema = new mongoose.Schema({
+  id: { type: String, unique: true },
+  name: { type: String, unique: true, lowercase: true, trim: true },
+  gender: String,
+  gender_probability: Number,
+  sample_size: Number,
+  age: Number,
+  age_group: String,
+  country_id: String,
+  country_probability: Number,
+  created_at: { type: String, default: () => new Date().toISOString() },
+});
+
+const Profile = mongoose.model("Profile", profileSchema);
 
 // =====================
 // HELPERS
@@ -45,6 +50,25 @@ const getAgeGroup = (age: number): string => {
   if (age <= 59) return "adult";
   return "senior";
 };
+
+// =====================
+// CONNECT DB
+// =====================
+async function connectDB() {
+  if (!MONGO_URI) {
+    console.error("❌ MONGO_URI is missing in .env file");
+    process.exit(1);
+  }
+
+  try {
+    await mongoose.connect(MONGO_URI);
+    console.log("MongoDB connected 🚀");
+  } catch (err) {
+    console.error("MongoDB connection failed ❌");
+    console.error(err);
+    process.exit(1);
+  }
+}
 
 // =====================
 // ROUTES
@@ -68,10 +92,7 @@ app.post("/api/profiles", async (req: Request, res: Response) => {
     name = name.trim().toLowerCase();
 
     // Idempotency check
-    const [existing] = await sql`
-      SELECT * FROM profiles WHERE name = ${name}
-    `;
-
+    const existing = await Profile.findOne({ name });
     if (existing) {
       return res.status(200).json({
         status: "success",
@@ -102,26 +123,19 @@ app.post("/api/profiles", async (req: Request, res: Response) => {
       curr.probability > prev.probability ? curr : prev,
     );
 
-    const [profile] = await sql`
-      INSERT INTO profiles (
-        id, name, gender, gender_probability, sample_size,
-        age, age_group, country_id, country_probability, created_at
-      ) VALUES (
-        ${uuidv7()},
-        ${name},
-        ${g.gender},
-        ${g.probability},
-        ${g.count},
-        ${a.age},
-        ${getAgeGroup(a.age)},
-        ${topCountry.country_id},
-        ${topCountry.probability},
-        ${new Date().toISOString()}
-      )
-      RETURNING *
-    `;
+    const newProfile = await Profile.create({
+      id: uuidv7(),
+      name,
+      gender: g.gender,
+      gender_probability: g.probability,
+      sample_size: g.count,
+      age: a.age,
+      age_group: getAgeGroup(a.age),
+      country_id: topCountry.country_id,
+      country_probability: topCountry.probability,
+    });
 
-    return res.status(201).json({ status: "success", data: profile });
+    return res.status(201).json({ status: "success", data: newProfile });
   } catch (error) {
     console.error(error);
     res.status(500).json({ status: "error", message: "Internal server error" });
@@ -133,15 +147,12 @@ app.get("/api/profiles", async (req: Request, res: Response) => {
   try {
     const { gender, country_id, age_group } = req.query;
 
-    const results = await sql`
-      SELECT id, name, gender, age, age_group, country_id
-      FROM profiles
-      WHERE
-        ${gender ? sql`gender = ${String(gender).toLowerCase()}` : sql`TRUE`}
-        AND ${country_id ? sql`country_id = ${String(country_id).toUpperCase()}` : sql`TRUE`}
-        AND ${age_group ? sql`age_group = ${String(age_group).toLowerCase()}` : sql`TRUE`}
-    `;
+    const query: any = {};
+    if (gender) query.gender = String(gender).toLowerCase();
+    if (country_id) query.country_id = String(country_id).toUpperCase();
+    if (age_group) query.age_group = String(age_group).toLowerCase();
 
+    const results = await Profile.find(query);
     res.json({ status: "success", count: results.length, data: results });
   } catch (error) {
     res.status(500).json({ status: "error", message: "Search failed" });
@@ -149,42 +160,50 @@ app.get("/api/profiles", async (req: Request, res: Response) => {
 });
 
 // GET SINGLE PROFILE
-app.get("/api/profiles/:id", async (req: Request<{ id: string }>, res: Response) => {
-  try {
-    const [profile] = await sql`
-      SELECT * FROM profiles WHERE id = ${req.params.id}
-    `;
+app.get(
+  "/api/profiles/:id",
+  async (req: Request<{ id: string }>, res: Response) => {
+    try {
+      const profile = await Profile.findOne({ id: req.params.id });
 
-    if (!profile) {
-      return res.status(404).json({ status: "error", message: "Not found" });
+      if (!profile) {
+        return res.status(404).json({ status: "error", message: "Not found" });
+      }
+
+      res.json({ status: "success", data: profile });
+    } catch (error) {
+      res
+        .status(500)
+        .json({ status: "error", message: "Internal server error" });
     }
-
-    res.json({ status: "success", data: profile });
-  } catch (error) {
-    res.status(500).json({ status: "error", message: "Internal server error" });
-  }
-});
+  },
+);
 
 // DELETE PROFILE
-app.delete("/api/profiles/:id", async (req: Request<{ id: string }>, res: Response) => {
-  try {
-    const [deleted] = await sql`
-      DELETE FROM profiles WHERE id = ${req.params.id} RETURNING *
-    `;
+app.delete(
+  "/api/profiles/:id",
+  async (req: Request<{ id: string }>, res: Response) => {
+    try {
+      const deleted = await Profile.findOneAndDelete({ id: req.params.id });
 
-    if (!deleted) {
-      return res.status(404).json({ status: "error", message: "Not found" });
+      if (!deleted) {
+        return res.status(404).json({ status: "error", message: "Not found" });
+      }
+
+      res.status(204).send();
+    } catch (error) {
+      res
+        .status(500)
+        .json({ status: "error", message: "Internal server error" });
     }
-
-    res.status(204).send();
-  } catch (error) {
-    res.status(500).json({ status: "error", message: "Internal server error" });
-  }
-});
+  },
+);
 
 // =====================
-// START SERVER
+// STARTUP
 // =====================
+await connectDB();
+
 app.listen(PORT, () => {
   console.log(`Server running on port ${PORT} 🚀`);
 });
